@@ -96,7 +96,7 @@ $("searchForm").addEventListener("submit", async e => {
   $("status").textContent = "Searching…"; $("results").innerHTML = "";
   try {
     results = await search(query, lang);
-    $("status").textContent = results.length ? `${results.length} result(s) from Wikipedia (${lang}). Save the one that matches your bike.` : "No details found. You can still save it manually.";
+    $("status").textContent = results.length ? `${results.length} result(s) from Wikipedia. Pick the one that matches your bike, or save your own entry below.` : "Wikipedia has no page for this model. Use the links below or save it manually.";
   } catch (err) {
     results = [];
     $("status").textContent = "Search failed (" + err.message + "). You can still save it manually.";
@@ -104,23 +104,51 @@ $("searchForm").addEventListener("submit", async e => {
   renderResults();
 });
 
-async function search(q, lang){
-  const word = MOTO_WORD[lang] || MOTO_WORD.en;
+async function wiki(q, lang){
   const url = `https://${lang}.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search`
-    + `&gsrsearch=${encodeURIComponent(q + " " + word)}&gsrlimit=6&prop=extracts|pageimages|info`
+    + `&gsrsearch=${encodeURIComponent(q)}&gsrlimit=5&prop=extracts|pageimages|info`
     + `&exintro=1&explaintext=1&exchars=450&piprop=thumbnail&pithumbsize=320&inprop=url`;
   const r = await fetch(url);
   if (!r.ok) throw new Error("HTTP " + r.status);
   const data = await r.json();
-  const pages = Object.values(data.query?.pages || {}).sort((a,b) => a.index - b.index);
-  return pages.map(p => ({ title:p.title, summary:p.extract || "", image:p.thumbnail?.source || "", url:p.fullurl, lang }));
+  return Object.values(data.query?.pages || {}).sort((a,b) => a.index - b.index)
+    .map(p => ({ title:p.title, summary:p.extract || "", image:p.thumbnail?.source || "", url:p.fullurl, lang }));
+}
+
+// "Honda CB300F" -> also try "Honda CB 300 F", the bare model "CB300F", and with a "motorcycle" word
+function variants(q, lang){
+  const spaced = q.replace(/([a-zA-Z])(\d)/g, "$1 $2").replace(/(\d)([a-zA-Z])/g, "$1 $2");
+  const model = q.split(/\s+/).slice(1).join(" ");
+  const word = MOTO_WORD[lang] || MOTO_WORD.en;
+  return [...new Set([q, spaced, q + " " + word, model && model.length > 2 ? model + " " + word : ""].filter(Boolean))];
+}
+
+async function search(q, lang){
+  const langs = lang === "en" ? ["en"] : [lang, "en"];
+  const jobs = langs.flatMap(l => variants(q, l).map(v => wiki(v, l).catch(() => null)));
+  const all = await Promise.all(jobs);
+  if (all.every(x => x === null)) throw new Error("network");
+  const seen = new Set(), out = [];
+  const toks = q.toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter(Boolean);
+  for (const r of all.flat().filter(Boolean)) {
+    if (seen.has(r.url)) continue; seen.add(r.url);
+    const text = (r.title + " " + r.summary).toLowerCase().replace(/[^a-z0-9 ]/g, " ");
+    r.score = toks.filter(t => text.includes(t)).length;   // how many search words appear
+    out.push(r);
+  }
+  return out.sort((a, b) => b.score - a.score).slice(0, 8);
 }
 
 function renderResults(){
+  const q = encodeURIComponent(lastSearch.query + " " + lastSearch.country);
   const manual = `<div class="card"><div class="noimg">✍️</div><div class="body">
-    <h3>Save "${esc(lastSearch.query)}" without details</h3>
-    <p>Add it manually and write your own notes.</p>
-    <div class="actions"><button class="small primary" data-manual>Save manually</button></div></div></div>`;
+    <h3>Save "${esc(lastSearch.query)}" with your own details</h3>
+    <p>Not on Wikipedia? Save it, then fill in specs and notes. Look up the specs here:</p>
+    <div class="actions">
+      <button class="small primary" data-manual>Save manually</button>
+      <a class="meta" href="https://www.google.com/search?q=${q}+ficha+tecnica+specs" target="_blank" rel="noopener">Specs search ↗</a>
+      <a class="meta" href="https://www.google.com/search?tbm=isch&q=${q}" target="_blank" rel="noopener">Images ↗</a>
+    </div></div></div>`;
   $("results").innerHTML = results.map((r,i) => `
     <div class="card">
       ${r.image ? `<img src="${esc(r.image)}" alt="" loading="lazy">` : `<div class="noimg">🏍️</div>`}
@@ -153,7 +181,7 @@ function add(d){
 
 function renderSaved(){
   const f = $("filter").value.toLowerCase();
-  const list = bikes.filter(b => !f || (b.name+" "+b.country+" "+b.notes+" "+b.searched).toLowerCase().includes(f));
+  const list = bikes.filter(b => !f || (b.name+" "+b.country+" "+b.notes+" "+(b.specs||"")+" "+b.searched).toLowerCase().includes(f));
   $("count").textContent = bikes.length;
   $("saved").innerHTML = list.length ? list.map(b => `
     <div class="card" data-id="${esc(b.id)}">
@@ -163,6 +191,7 @@ function renderSaved(){
         <div><span class="badge">${esc((COUNTRIES.find(c=>c[0]===b.country)||[,""])[1])} ${esc(b.country)}</span>
           <span class="meta">saved ${new Date(b.savedAt).toLocaleDateString()}</span></div>
         ${b.summary ? `<p>${esc(b.summary)}</p>` : ""}
+        <input data-specs placeholder="Specs: engine, power, weight, price…" value="${esc(b.specs||"")}" style="width:100%;margin-top:8px">
         <textarea placeholder="Your notes (year, color, mileage, price…)" data-notes>${esc(b.notes)}</textarea>
         <div class="actions">
           ${b.url ? `<a class="meta" href="${esc(b.url)}" target="_blank" rel="noopener">Wikipedia ↗</a>` : ""}
@@ -173,9 +202,10 @@ function renderSaved(){
 }
 
 $("saved").addEventListener("input", e => {
-  if (!e.target.matches("[data-notes]")) return;
+  const isNotes = e.target.matches("[data-notes]"), isSpecs = e.target.matches("[data-specs]");
+  if (!isNotes && !isSpecs) return;
   const b = bikes.find(x => x.id === e.target.closest(".card").dataset.id);
-  if (b) { b.notes = e.target.value; persist(); }
+  if (b) { b[isNotes ? "notes" : "specs"] = e.target.value; persist(); }
 });
 $("saved").addEventListener("click", e => {
   if (!e.target.matches("[data-del]")) return;
